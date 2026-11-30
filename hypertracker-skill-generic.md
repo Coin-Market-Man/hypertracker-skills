@@ -33,7 +33,7 @@ All REST paths below are relative to this base URL. WebSocket streams use `wss:/
 9. **Default page size varies by endpoint.** 50 for HYPE holders; 100 for orders, closed trades, closed-trade fills, fundings, wallets, builder users and tracked addresses; 250 for liquidation risk; 500 for fills, builder fills, liquidation fills and cohort bias history; 1000 for positions and position metrics; 25 for the perp-PnL leaderboard; 100 for the all-PnL and biggest-positions leaderboards. `/candles` takes `limit` 1-601 and has no cursor. Most endpoints cap `limit` at 1000; closed trades, closed-trade fills, fundings, wallets, liquidation risk and HYPE holders cap at 500; `/leaderboards/perp-pnl` accepts only 25, 50 or 100, while `/leaderboards/all-pnl` and `/leaderboards/biggest-positions` accept 1 to 100.
 10. **Leaderboards: set `orderBy` to the same value as `rankBy`.** `orderBy` controls the sort and defaults to `pnlAllTime`; `rankBy` only controls the `rank` number. `?rankBy=pnlDay&limit=25` alone returns the all-time top, not today's. Use `?rankBy=pnlDay&orderBy=pnlDay&order=desc&limit=25`.
 11. **Follow redirects and download immediately.** Several endpoints answer with a 302 to a pre-signed S3 file, or return a `downloadUrl` (CSV/JSON exports, snapshot summaries, builder lists, and `/hypertracker/state/status`, whose `status.json` link expires after about 120 seconds). `requests` and `fetch` follow redirects by default; with curl use `-L`. Pre-signed links expire after 30 to 240 seconds (30 seconds for per-coin exports and `/segments/{id}/summary`). A 0-byte body usually means the redirect was not followed.
-12. **Most data refreshes on each Hyperliquid state update (about every 30 minutes).** Order snapshots refresh every 5 minutes; see Data Freshness below. Polling faster than the cadence uses your usage allowance without returning new data.
+12. **Most data refreshes on each Hyperliquid state update (about every 25 to 30 minutes).** Order snapshots refresh every 5 minutes; see Data Freshness below. Polling faster than the cadence uses your usage allowance without returning new data.
 
 ---
 
@@ -43,7 +43,7 @@ All REST paths below are relative to this base URL. WebSocket streams use `wss:/
 |------|----------------|
 | Order snapshots (`/orders/5m-snapshots/*`) | Every 5 minutes |
 | Exchange-wide position metrics (`/position-metrics/general`) | About every 10 minutes |
-| State, positions, per-coin and per-cohort metrics, heatmap, open-position CSVs | Each state update, about every 30 minutes. Check `GET /hypertracker/state/status` (`lastUpdate`, `nextUpdate`) or subscribe to the state webhook. |
+| State, positions, per-coin and per-cohort metrics, heatmap, open-position CSVs | Each state update, about every 25 to 30 minutes. Check `GET /hypertracker/state/status` (`lastUpdate`, `nextUpdate`) or subscribe to the state webhook. |
 | Cohort bias history (`/segments/{id}/bias-history`) | Stored every 2 hours by default (about every 30 minutes with `positionRecencyTimeframe=24h` and a `start`; a call without `start` is always 2-hourly) |
 | Closed trades | About 10 seconds after a trade's final fill |
 | 1-second candles (`/candles`) | Near real time (the current second is included and may still be forming) |
@@ -401,7 +401,13 @@ An omitted `coin` filter means all perp markets.
 
 ### State Webhooks
 
-Configure in the API Dashboard (Webhook States card, then Add Webhook URL; `https://` only, optional Bearer header). After each state refresh (about every 30 minutes) HyperTracker POSTs `{"event": "stateUpdated", "timestamp": "...", "data": {}}`. The ping carries no data; use it to trigger your REST refresh instead of polling. Check the pricing page for which plans include webhooks.
+Configure in the API Dashboard (Webhook States card, then Add Webhook URL; `https://` only, optional Bearer header). After each state refresh (about every 25 to 30 minutes) HyperTracker POSTs:
+
+```json
+{"event": "export.done", "timestamp": "2026-11-09T11:51:00.806Z", "data": {"timestamp": 1794225055701, "exportId": 949556, "lastUpdate": "2026-11-09T11:50:55.701Z", "nextUpdate": "2026-11-09T12:18:14.593Z", "nextUpdateThreshold": "2026-11-09T12:20:16.697Z"}}
+```
+
+`export.done` is currently the only event. `timestamp` is the delivery attempt (a retry gets a new value); `data.timestamp` and `data.lastUpdate` are when the export finished. `data.exportId` always increases: use it to order and deduplicate (up to 5 attempts with exponential backoff and a 5-second timeout, so the same ID can arrive twice). IDs can skip numbers (a failed export uses an ID without a webhook), so a gap does not mean a lost delivery. `nextUpdate` (median interval over the last 24 hours) and `nextUpdateThreshold` (95th percentile) are estimates; if no webhook has arrived by `nextUpdateThreshold`, treat the update as delayed and poll `/hypertracker/state/status`. The payload carries no dataset rows; use it to trigger your REST refresh instead of polling. Webhooks are included on every plan, including Free.
 
 ### Enterprise & Dedicated Infrastructure
 
@@ -711,7 +717,7 @@ Paginated endpoints return a named array plus `nextCursor`. The array key varies
 | Stream | $1,999/mo | 2,000,000/mo | 500 req/min | REST, server-side alerts, WebSocket streams (up to 100 order book streams, L4) |
 | Enterprise | Custom | Custom | Custom | Dedicated infrastructure, multi-region, white-label |
 
-Usage is metered in tokens shared across the whole API. Server-side alerts use one token per management request and per successful delivery. The per-minute rate limit counts requests. Webhook availability by plan is shown on the pricing page: https://app.coinmarketman.com/hypertracker/api
+Usage is metered in tokens shared across the whole API. Server-side alerts use one token per management request and per successful delivery. The per-minute rate limit counts requests. Webhooks are included on every plan, including Free: https://app.coinmarketman.com/hypertracker/api
 
 On `429`, the body is `{"error": "rate_limit_exceeded", "message": "...", "retry_after": 42}`. Wait `retry_after` seconds (or the `Retry-After` header when present), then retry with exponential backoff. Pace bulk sweeps (e.g. one request every 0.2 to 0.5 seconds) and cache responses: most data only changes on each state update.
 
@@ -933,7 +939,7 @@ def cohort_addresses(segment_id):
             return out
 
 watch = cohort_addresses(8)                    # Money Printers; segmentIds=[8, 9] returns the union
-# On each state webhook ("stateUpdated") or every 30-60 minutes: refetch and diff
+# On each state webhook ("export.done") or every 30-60 minutes: refetch and diff
 fresh = cohort_addresses(8)
 joined, left = fresh - watch, watch - fresh    # update WebSocket address filters / alert rules with these
 ```
@@ -1234,8 +1240,8 @@ Endpoints: `/fundings?address={address}&startTime=...&endTime=...`, `/closed-tra
 Pull funding in windows of 28 days or less (the limit is one calendar month), total `fundingAmount` per coin, and compare with realized PnL per coin from closed trades. Flag positions where funding paid ate most of the gain.
 
 **"Keep a dashboard in sync without polling"**
-Endpoints: state webhook (`stateUpdated`), `/hypertracker/state/status`, any REST endpoints
-Register a state webhook in the API dashboard. On each `stateUpdated` ping, re-fetch the endpoints your dashboard shows. Use `/hypertracker/state/status` as a fallback check if a ping is missed.
+Endpoints: state webhook (`export.done`), `/hypertracker/state/status`, any REST endpoints
+Register a state webhook in the API dashboard. On each `export.done` webhook (dedupe on `exportId`), re-fetch the endpoints your dashboard shows. Use `/hypertracker/state/status` as a fallback check if a ping is missed.
 
 ---
 
@@ -1257,7 +1263,7 @@ Register a state webhook in the API dashboard. On each `stateUpdated` ping, re-f
 | 0-byte response or broken download | The endpoint redirected to a pre-signed file. Follow redirects (`curl -L`) and fetch `downloadUrl` immediately; links can expire in as little as 30 seconds. |
 | `/wallets` returns no items for a real address | Only active wallets are listed (perp volume in the last 30 days or an open position), and the address must be lowercase. Use `/closed-trades/summary` for history. |
 | A coin is missing from liquidation risk | Results are sorted by `percentRisk`; page with `offset`. |
-| Data looks stale | Most data updates on Hyperliquid state updates (about every 30 minutes). Read `createdAt` and check `/hypertracker/state/status`. |
+| Data looks stale | Most data updates on Hyperliquid state updates (about every 25 to 30 minutes). Read `createdAt` and check `/hypertracker/state/status`. |
 | Cohort totals look doubled | You summed size and PnL cohorts together. Sum within one axis only. |
 | `POST /info` returns 400 "Invalid Hyperliquid wallet address" | Include `user` in the body for every `type`. |
 | WebSocket connect returns 403 / `1080`, or `l4book:*` is refused with `1084` | WebSocket access starts on Surge; Free and Pulse cannot connect. `l4book:*` needs Stream, and `allmids:stream` is enabled on request. |
